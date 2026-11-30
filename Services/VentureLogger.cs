@@ -17,23 +17,48 @@ public sealed unsafe class VentureLogger : IDisposable
 
     public VentureLogger(Plugin plugin) => _plugin = plugin;
 
-    private long _lastLoggedUnix;
+    private bool _currentWindowLogged;
+    private nint _lastHandledAddon;
 
     public void Enable()
-        => Plugin.AddonLifecycle.RegisterListener(AddonEvent.PostUpdate, AddonName, OnResult);
+    {
+        Plugin.AddonLifecycle.RegisterListener(AddonEvent.PostUpdate, AddonName, OnResult);
+        Plugin.AddonLifecycle.RegisterListener(AddonEvent.PreFinalize, AddonName, OnClose);
+    }
 
     public void Dispose()
-        => Plugin.AddonLifecycle.UnregisterListener(OnResult);
+    {
+        Plugin.AddonLifecycle.UnregisterListener(OnResult);
+        Plugin.AddonLifecycle.UnregisterListener(OnClose);
+    }
+
+    private void OnClose(AddonEvent type, AddonArgs args)
+    {
+        _currentWindowLogged = false;
+        _lastHandledAddon = nint.Zero;
+    }
 
     private void OnResult(AddonEvent type, AddonArgs args)
     {
         try
         {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (now - _lastLoggedUnix < 5) return; // Debounce 5 seconds per window
-
             var addon = (AtkUnitBase*)args.Addon.Address;
             if (addon == null) return;
+
+            // Reset if a new window instance opened
+            if (_lastHandledAddon != args.Addon.Address)
+            {
+                _lastHandledAddon = args.Addon.Address;
+                _currentWindowLogged = false;
+            }
+
+            if (_currentWindowLogged) return;
+
+            // Debug dump nodes if enabled
+            if (_plugin.Config.DebugDumpNodes)
+            {
+                DumpAllTextNodes(&addon->UldManager);
+            }
 
             (uint Id, string Name)? resolved = null;
             if (_plugin.Config.ItemNameNodeId > 0)
@@ -81,12 +106,41 @@ public sealed unsafe class VentureLogger : IDisposable
             _plugin.Config.Records.Add(record);
             _plugin.Config.Save();
 
-            _lastLoggedUnix = now;
+            _currentWindowLogged = true;
             Plugin.Log.Information($"[OnionHunter] Logged venture return: {record.ItemName}");
         }
         catch (Exception ex)
         {
             Plugin.Log.Error(ex, "[OnionHunter] Failed to parse a venture result.");
+        }
+    }
+
+    private static void DumpAllTextNodes(AtkUldManager* mgr)
+    {
+        if (mgr == null) return;
+        for (var i = 0; i < mgr->NodeListCount; i++)
+        {
+            var n = mgr->NodeList[i];
+            if (n == null) continue;
+
+            if (n->Type == NodeType.Text)
+            {
+                var tn = (AtkTextNode*)n;
+                if (tn->NodeText.StringPtr.Value != null)
+                {
+                    var text = Dalamud.Memory.MemoryHelper.ReadSeStringNullTerminated((nint)tn->NodeText.StringPtr.Value).TextValue;
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        Plugin.Log.Information($"[OnionHunter Dump] NodeId: {n->NodeId}, Text: '{text.Trim()}'");
+                    }
+                }
+            }
+
+            var cn = n->GetAsAtkComponentNode();
+            if (cn != null && cn->Component != null)
+            {
+                DumpAllTextNodes(&cn->Component->UldManager);
+            }
         }
     }
 
